@@ -43,6 +43,7 @@ local DEFAULTS = {
 	macroNames = true,
 	counts = true,
 	procGlow = true,
+	barArt = true,      -- copy the bars' art (Action Bar 1's "Bar Art")
 	clickable = false,  -- click the copies to use the abilities
 	dragDrop = false,   -- drag spells onto / off the copies (changes the originals)
 	alignX = false,     -- keep the copies centered on the originals horizontally
@@ -212,6 +213,12 @@ ns.root = root
 local dragArea = CreateFrame("Frame", nil, root)
 dragArea:SetFrameLevel(root:GetFrameLevel() + 50)
 dragArea:Hide()
+
+-- Copy of the bars' art (Action Bar 1's background, end caps, page
+-- number...), drawn behind the copies
+local artHolder = CreateFrame("Frame", nil, root)
+artHolder:SetAllPoints(root)
+artHolder:SetFrameLevel(root:GetFrameLevel())
 
 dragArea.bg = dragArea:CreateTexture(nil, "BACKGROUND")
 dragArea.bg:SetAllPoints()
@@ -563,6 +570,161 @@ end
 
 local function IsBarEnabled(m)
 	return db.bars[m.bar] ~= false
+end
+
+-- The bar a button belongs to: the Edit Mode frame of that bar (it holds
+-- the buttons and the bar's art), or else the button's parent. The
+-- buttons may sit in containers inside it, which don't hold the art.
+-- nil when the button has no bar of its own.
+local function GetBarFrame(src)
+	local parent = src:GetParent()
+	local f = parent
+	for _ = 1, 6 do
+		if not f or f == UIParent then break end
+		if f.system ~= nil or f.Selection then return f end
+		f = f:GetParent()
+	end
+	if parent and parent ~= UIParent then return parent end
+	return nil
+end
+
+---------------------------------------------------------------------------
+-- Bar art: textures and texts of the bars that aren't part of a button
+-- (Action Bar 1's background, end caps and page number when "Bar Art" is
+-- shown), copied behind the copies at the same place and size.
+---------------------------------------------------------------------------
+
+local artClones = {}     -- original region -> clone
+local artTexts = {}      -- original font string -> clone, for quick updates
+
+local function ArtRect(region)
+	local ok, left, bottom, width, height = pcall(region.GetRect, region)
+	if not ok or not left or issecret(left) or issecret(width)
+		or width <= 0 or height <= 0 then
+		return nil
+	end
+	local s = region:GetEffectiveScale()
+	return left * s, bottom * s, width * s, height * s, s
+end
+
+-- Opacity of a region inside its bar, without the bar's own opacity
+-- (we fade the bar itself when the originals are hidden)
+local function ArtAlpha(region, bar)
+	local a = region:GetAlpha()
+	local f = region:GetParent()
+	for _ = 1, 8 do
+		if not f or f == bar then break end
+		a = a * f:GetAlpha()
+		f = f:GetParent()
+	end
+	return a
+end
+
+-- Visible textures and texts of a bar, skipping buttons (action buttons,
+-- page arrows), cooldowns, status bars and the Edit Mode highlight
+local function CollectArt(frame, bar, list, depth)
+	for i = 1, select("#", frame:GetRegions()) do
+		local r = select(i, frame:GetRegions())
+		if (r:IsObjectType("Texture") or r:IsObjectType("FontString")) and r:IsVisible() then
+			list[#list + 1] = r
+		end
+	end
+	if depth <= 0 then return end
+	for i = 1, select("#", frame:GetChildren()) do
+		local child = select(i, frame:GetChildren())
+		if child:GetObjectType() == "Frame" and child ~= bar.Selection and child:IsVisible() then
+			CollectArt(child, bar, list, depth - 1)
+		end
+	end
+end
+
+local function SyncArtRegion(src, bar, uiScale, sx, sy, extend)
+	local left, bottom, width, height, s = ArtRect(src)
+	if not left then return false end
+	local isText = src:IsObjectType("FontString")
+	local c = artClones[src]
+	if not c then
+		c = isText and artHolder:CreateFontString(nil, "ARTWORK")
+			or artHolder:CreateTexture(nil, "ARTWORK")
+		artClones[src] = c
+		if isText then artTexts[src] = c end
+	end
+	pcall(function()
+		local layer, sublevel = src:GetDrawLayer()
+		if layer then c:SetDrawLayer(layer, sublevel) end
+		if isText then
+			local font, size, flags = src:GetFont()
+			if font then c:SetFont(font, size * s / uiScale, flags) end
+			c:SetText(src:GetText() or "")
+			c:SetTextColor(src:GetTextColor())
+			c:SetJustifyH(src:GetJustifyH())
+			c:SetJustifyV(src:GetJustifyV())
+		else
+			local atlas = src.GetAtlas and src:GetAtlas()
+			if atlas and not issecret(atlas) then
+				c:SetAtlas(atlas, false)
+			else
+				c:SetTexture(src:GetTexture())
+			end
+			c:SetTexCoord(src:GetTexCoord())
+			c:SetBlendMode(src:GetBlendMode())
+			c:SetDesaturated(src:IsDesaturated())
+			c:SetVertexColor(src:GetVertexColor())
+			if src.GetRotation then c:SetRotation(src:GetRotation()) end
+			if src.GetHorizTile then
+				c:SetHorizTile(src:GetHorizTile())
+				c:SetVertTile(src:GetVertTile())
+			end
+		end
+		c:SetAlpha(ArtAlpha(src, bar))
+	end)
+	c:SetSize(width / uiScale, height / uiScale)
+	c:ClearAllPoints()
+	c:SetPoint("CENTER", root, "CENTER",
+		(left + width / 2 - sx) / uiScale, (bottom + height / 2 - sy) / uiScale)
+	c:Show()
+	if extend then extend({ x = left, y = bottom, w = width, h = height }) end
+	return true
+end
+
+-- Copies the art of every copied bar. extend (optional) widens the area
+-- the copies cover, from Layout.
+local function SyncArt(extend)
+	local used = {}
+	if db.barArt and root:IsShown() then
+		local uiScale = UIParent:GetEffectiveScale()
+		local sx, sy = UIParent:GetCenter()
+		sx, sy = sx * uiScale, sy * uiScale
+		local bars = {}
+		for _, m in ipairs(mirrors) do
+			if IsBarEnabled(m) and m.src:IsVisible() then
+				local bar = GetBarFrame(m.src)
+				if bar and not bars[bar] then
+					bars[bar] = true
+					local list = {}
+					CollectArt(bar, bar, list, 3)
+					for _, region in ipairs(list) do
+						if SyncArtRegion(region, bar, uiScale, sx, sy, extend) then
+							used[region] = true
+						end
+					end
+				end
+			end
+		end
+	end
+	for region, c in pairs(artClones) do
+		if not used[region] then c:Hide() end
+	end
+end
+
+-- Texts like the page number change often: just their text, every tick
+local function SyncArtTexts()
+	for src, c in pairs(artTexts) do
+		if c:IsShown() then
+			local text = src:GetText()
+			if not issecret(text) and text ~= c:GetText() then c:SetText(text or "") end
+		end
+	end
 end
 
 ---------------------------------------------------------------------------
@@ -937,8 +1099,8 @@ local function Layout()
 				m.lastRect = r
 				Extend(r)
 			end
-			local bar = m.src:GetParent()
-			if bar and bar ~= UIParent and not measuredBars[bar] then
+			local bar = GetBarFrame(m.src)
+			if bar and not measuredBars[bar] then
 				measuredBars[bar] = true
 				local barRect = bar:IsVisible() and PixelRect(bar)
 				if barRect and barRect.w > 0 and barRect.h > 0 then
@@ -973,6 +1135,9 @@ local function Layout()
 			PlaceRegions(m, m.src:GetEffectiveScale() / uiScale)
 		end
 	end
+
+	-- Bar art, behind the copies (it widens the area they cover)
+	SyncArt(Extend)
 
 	-- Drag area covers all the bars
 	copyBounds = {
@@ -1159,8 +1324,7 @@ local function CollectOriginals()
 	local list = {}
 	for _, m in ipairs(mirrors) do
 		if IsBarEnabled(m) then
-			local bar = m.src:GetParent()
-			list[(bar and bar ~= UIParent) and bar or m.src] = true
+			list[GetBarFrame(m.src) or m.src] = true
 		end
 	end
 	-- Frames no longer managed get their opacity back
@@ -1206,7 +1370,7 @@ local function IsOwnerHidden(button)
 	if owner == nil then return false end
 	if owner ~= "orig" then return true end
 	if not origHiding then return false end
-	local bar = button:GetParent()
+	local bar = GetBarFrame(button)
 	return (origFrames[button] or (bar and origFrames[bar])) and true or false
 end
 
@@ -1569,6 +1733,7 @@ local function Setup()
 			Layout()
 			if prof then Measure("layout", start) end
 		end
+		if currentAlpha > 0 then SyncArtTexts() end
 		ApplyClicks(false)
 
 		-- Safety net: a full copy every few seconds, in case something
@@ -1581,6 +1746,8 @@ local function Setup()
 			end
 			-- Glows set to ignore a hidden bar's opacity, in case a hook missed one
 			UpdateGlowOpacity()
+			-- Bar art shown or hidden (Edit Mode's "Hide Bar Art", paging...)
+			SyncArt()
 			-- If the copies ended up hidden (for example the originals
 			-- couldn't be measured for a moment), try again
 			if db.enabled and not root:IsShown() then

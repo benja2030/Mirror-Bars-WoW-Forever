@@ -463,6 +463,10 @@ PAGES[#PAGES + 1] = { title = "Display", build = function(page, db)
 		function() return db.procGlow end,
 		function(v) db.procGlow = v end,
 		"Copy the glow shown when a spell procs.")
+	Checkbox(card, "Bar art", COLUMN2 - 4, y,
+		function() return db.barArt end,
+		function(v) db.barArt = v end,
+		"Copy the bars' art, like Action Bar 1's background and end caps when Edit Mode's \"Hide Bar Art\" is off.")
 end }
 
 PAGES[#PAGES + 1] = { title = "Interaction", build = function(page, db)
