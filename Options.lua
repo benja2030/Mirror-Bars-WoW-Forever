@@ -408,8 +408,8 @@ PAGES[#PAGES + 1] = { title = "Original bars", build = function(page, db)
 	end
 	y = y - 36
 	Note(card, "Only the bars you copy (see Bars) are faded. They are made transparent, "
-		.. "not hidden, so your keybinds keep working, but where they are they still show "
-		.. "tooltips and catch clicks. They come back while Edit Mode is open.",
+		.. "not hidden, so your keybinds keep working. While invisible they can't be clicked "
+		.. "(in combat, decided when it starts). They come back while Edit Mode is open.",
 		CARD_PAD, y, INNER)
 end }
 

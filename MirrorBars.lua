@@ -1336,9 +1336,24 @@ local function CollectOriginals()
 	origFrames = list
 end
 
+-- Worked out from the frame's rectangle: the bars may have their mouse
+-- turned off, and the game's own mouse-over checks fail in Forever
+local function IsCursorOver(frame)
+	if not frame:IsVisible() then return false end
+	local ok, left, bottom, width, height = pcall(frame.GetRect, frame)
+	if not ok or not left or issecret(left) or issecret(bottom)
+		or issecret(width) or issecret(height) then
+		return false
+	end
+	local s = frame:GetEffectiveScale()
+	local x, y = GetCursorPosition()
+	x, y = x / s, y / s
+	return x >= left and x <= left + width and y >= bottom and y <= bottom + height
+end
+
 local function IsMouseOverOriginals()
 	for frame in pairs(origFrames) do
-		if frame:IsVisible() and frame:IsMouseOver() then return true end
+		if IsCursorOver(frame) then return true end
 	end
 	return false
 end
@@ -1539,6 +1554,91 @@ local function UpdateOriginals(elapsed)
 end
 
 ---------------------------------------------------------------------------
+-- Mouse on the original bars: while they're invisible, every part of them
+-- that uses the mouse ignores it, so they can't be clicked, show tooltips
+-- or take spells by mistake. Keybinds always work.
+-- The bars are protected: their mouse can't change in combat. Right before
+-- combat starts (the last moment it's allowed) it's decided for the whole
+-- fight: clickable only if they're visible then (or shown by combat). A
+-- bar that is invisible when combat starts can't be clicked until it ends,
+-- even if it shows up on mouse over.
+---------------------------------------------------------------------------
+
+local origMouseOff = {}     -- frame -> parts whose mouse we turned off
+local origMouseOn = true    -- mouse state applied to the originals
+local origFightMouse = nil  -- mouse chosen for the current fight
+
+local function DisableOriginalMouse(frame)
+	local list = origMouseOff[frame] or {}
+	origMouseOff[frame] = list
+	local function walk(f)
+		if f.IsMouseEnabled then
+			local ok, enabled = pcall(f.IsMouseEnabled, f)
+			-- A part whose answer is secret is left as it is
+			if ok and not issecret(enabled) and enabled
+				and pcall(f.EnableMouse, f, false) then
+				list[#list + 1] = f
+			end
+		end
+		if f.GetChildren then
+			for _, child in ipairs({ f:GetChildren() }) do walk(child) end
+		end
+	end
+	walk(frame)
+end
+
+local function RestoreOriginalMouse(frame)
+	local list = origMouseOff[frame]
+	if not list then return end
+	for _, f in ipairs(list) do pcall(f.EnableMouse, f, true) end
+	origMouseOff[frame] = nil
+end
+
+-- Will the originals be visible during the fight about to start?
+-- Conditions are answered as if combat had already started.
+local function OriginalsShownForFight()
+	if not HasAny(db.origHideWhen) or db.origAlphaHidden > 0 then return true end
+	if EditModeManagerFrame and EditModeManagerFrame:IsShown() then return true end
+	for _, c in ipairs(ns.ORIGINAL_CONDITIONS) do
+		if db.origHideWhen[c.key] then
+			if c.key == "combat" then return false end
+			if c.key ~= "nocombat" then
+				local ok, result = pcall(c.test)
+				if ok and result then return false end
+			end
+		end
+	end
+	return true
+end
+
+local function OriginalsMouseWanted()
+	if not origManaged then return true end
+	if origFightMouse ~= nil then return origFightMouse end
+	return origTarget > 0
+end
+
+-- recheck: walk the bars again while their mouse is off, for parts the
+-- game turned back on or that are new
+local function ApplyOriginalMouse(recheck)
+	if InCombatLockdown() then return end -- applied when combat ends
+	local want = OriginalsMouseWanted()
+	-- Frames we no longer fade get their mouse back
+	for frame in pairs(origMouseOff) do
+		if want or not origFrames[frame] then RestoreOriginalMouse(frame) end
+	end
+	if not want and (origMouseOn or recheck) then
+		for frame in pairs(origFrames) do DisableOriginalMouse(frame) end
+	end
+	origMouseOn = want
+end
+
+-- Right before combat
+local function ChooseOriginalMouseForFight()
+	origFightMouse = (not origManaged) or OriginalsShownForFight()
+	ApplyOriginalMouse(true)
+end
+
+---------------------------------------------------------------------------
 -- Public functions for the options window and minimap button
 ---------------------------------------------------------------------------
 
@@ -1557,6 +1657,7 @@ function ns.Refresh()
 	origTarget = OriginalsTarget()
 	UpdateOriginals(nil)
 	UpdateGlowOpacity()
+	ApplyOriginalMouse(true)
 	if ns.OnRefresh then ns.OnRefresh() end
 end
 
@@ -1724,6 +1825,7 @@ local function Setup()
 		local start = prof and now()
 		target = TargetAlpha()
 		origTarget = OriginalsTarget()
+		ApplyOriginalMouse()
 		if prof then Measure("conditions", start) start = now() end
 		for i = 1, #mirrors do
 			CheckMirror(mirrors[i])
@@ -1746,6 +1848,8 @@ local function Setup()
 			end
 			-- Glows set to ignore a hidden bar's opacity, in case a hook missed one
 			UpdateGlowOpacity()
+			-- Original bars' parts the game gave the mouse back to
+			if not origMouseOn then ApplyOriginalMouse(true) end
 			-- Bar art shown or hidden (Edit Mode's "Hide Bar Art", paging...)
 			SyncArt()
 			-- If the copies ended up hidden (for example the originals
@@ -1762,6 +1866,7 @@ local function Setup()
 	origTarget = OriginalsTarget()
 	UpdateOriginals(nil)
 	UpdateGlowOpacity()
+	ApplyOriginalMouse(true)
 
 	if ns.OnSetup then
 		for _, fn in ipairs(ns.OnSetup) do
@@ -1785,7 +1890,9 @@ events:SetScript("OnEvent", function(_, event, arg1)
 	elseif event == "PLAYER_REGEN_DISABLED" then
 		-- Last moment before combat lockdown: decide clicks for the fight
 		ApplyClicks(true)
+		ChooseOriginalMouseForFight()
 	elseif event == "PLAYER_REGEN_ENABLED" then
+		origFightMouse = nil
 		needsLayout = true
 		mouseState = nil
 		clickState = nil
