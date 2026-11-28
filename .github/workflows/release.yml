@@ -1,0 +1,87 @@
+# Builds the addon zip and publishes a GitHub Release.
+#
+# Runs on every push to main (and by hand from the Actions tab). It reads the
+# version from MirrorBars.toc; if there's no release for that version yet, it
+# creates the tag v<version>, a zip ready to drop into Interface\AddOns, and a
+# release whose notes are that version's section of CHANGELOG.md.
+# To publish a new release: bump "## Version:" in the .toc, add its changelog
+# section, and push.
+
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Read version from the .toc
+        id: version
+        run: |
+          version=$(sed -n 's/^## Version:[[:space:]]*\([^[:space:]]*\).*/\1/p' MirrorBars.toc | tr -d '\r')
+          if [ -z "$version" ]; then
+            echo "No '## Version:' line found in MirrorBars.toc" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+
+      - name: Check whether this version was already released
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${{ steps.version.outputs.tag }}" >/dev/null 2>&1; then
+            echo "Release ${{ steps.version.outputs.tag }} already exists, nothing to do."
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build the zip
+        if: steps.check.outputs.exists == 'false'
+        id: zip
+        run: |
+          # The zip holds a single MirrorBars folder, the name WoW expects
+          mkdir -p build/MirrorBars
+          cp MirrorBars.toc *.lua README.md CHANGELOG.md LICENSE build/MirrorBars/
+          cp -r Media build/MirrorBars/
+          zipname="MirrorBars-${{ steps.version.outputs.version }}.zip"
+          (cd build && zip -r -9 "../$zipname" MirrorBars)
+          unzip -l "$zipname"
+          echo "file=$zipname" >> "$GITHUB_OUTPUT"
+
+      - name: Release notes from the changelog
+        if: steps.check.outputs.exists == 'false'
+        run: |
+          # Everything under "## <version>" up to the next "## " heading
+          awk -v v="${{ steps.version.outputs.version }}" '
+            { sub(/\r$/, "") }
+            $0 == "## " v { found = 1; next }
+            found && /^## / { exit }
+            found { print }
+          ' CHANGELOG.md > notes.md
+          if [ ! -s notes.md ]; then
+            echo "Mirror Bars ${{ steps.version.outputs.version }}" > notes.md
+          fi
+          cat notes.md
+
+      - name: Create the release
+        if: steps.check.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ steps.version.outputs.tag }}" "${{ steps.zip.outputs.file }}" \
+            --target "${{ github.sha }}" \
+            --title "Mirror Bars ${{ steps.version.outputs.version }}" \
+            --notes-file notes.md

@@ -1,0 +1,15 @@
+## Interface: 16001
+## Title: Mirror Bars
+## Notes: Read-only copies of your action bars that show cooldowns, keybinds and tooltips.
+## Author: benja2030
+## Version: 0.7.2
+## SavedVariables: MirrorBarsDB
+## OptionalDeps: GlowingBars
+## IconTexture: Interface\AddOns\MirrorBars\Media\Icon
+## AddonCompartmentFunc: MirrorBars_OnAddonCompartmentClick
+## AddonCompartmentFuncOnEnter: MirrorBars_OnAddonCompartmentEnter
+## AddonCompartmentFuncOnLeave: MirrorBars_OnAddonCompartmentLeave
+
+MirrorBars.lua
+Options.lua
+Minimap.lua
