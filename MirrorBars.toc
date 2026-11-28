@@ -2,7 +2,7 @@
 ## Title: Mirror Bars
 ## Notes: Read-only copies of your action bars that show cooldowns, keybinds and tooltips.
 ## Author: benja2030
-## Version: 0.7.2
+## Version: 0.7.3
 ## SavedVariables: MirrorBarsDB
 ## OptionalDeps: GlowingBars
 ## IconTexture: Interface\AddOns\MirrorBars\Media\Icon

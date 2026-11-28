@@ -1188,6 +1188,163 @@ local function OriginalsTarget()
 	return db.origAlphaHidden / 100
 end
 
+---------------------------------------------------------------------------
+-- Glows that ignore their bar's opacity. Glowing Bars' "fade bars" option
+-- makes glowing buttons (or their glow frames) ignore the opacity of their
+-- bar, so a glow would still show on a bar that is hidden. On the copies
+-- that's always undone (they follow our own visibility); on the originals,
+-- while we fade them out, and put back when they come back.
+---------------------------------------------------------------------------
+
+local glowOwner = {}   -- copy -> true, original button -> "orig"
+local blockedIgnore = setmetatable({}, { __mode = "k" })  -- turned off by us
+local settingIgnore = false
+local origHiding = false
+
+local function IsOwnerHidden(button)
+	local owner = glowOwner[button]
+	if owner == nil then return false end
+	if owner ~= "orig" then return true end
+	if not origHiding then return false end
+	local bar = button:GetParent()
+	return (origFrames[button] or (bar and origFrames[bar])) and true or false
+end
+
+-- The copy or original button a frame or texture belongs to, if any
+local function FindOwner(region)
+	local f = region
+	for _ = 1, 6 do
+		if not f then return nil end
+		if glowOwner[f] ~= nil then return f end
+		f = f.GetParent and f:GetParent() or nil
+	end
+end
+
+local function SetIgnore(region, value)
+	settingIgnore = true
+	pcall(region.SetIgnoreParentAlpha, region, value)
+	settingIgnore = false
+end
+
+-- Hooked on every frame and texture: undo it right away when it's one of
+-- our buttons (or part of one) on a hidden bar
+local function OnSetIgnoreParentAlpha(region, value)
+	if settingIgnore or issecret(value) then return end
+	local owner = FindOwner(region)
+	if not owner then return end
+	if not value then
+		blockedIgnore[region] = nil
+	elseif IsOwnerHidden(owner) then
+		blockedIgnore[region] = true
+		SetIgnore(region, false)
+	end
+end
+
+local function SweepRegion(region, hidden)
+	if hidden then
+		if not region.IsIgnoringParentAlpha then return end
+		local ok, ignoring = pcall(region.IsIgnoringParentAlpha, region)
+		if ok and not issecret(ignoring) and ignoring then
+			blockedIgnore[region] = true
+			SetIgnore(region, false)
+		end
+	elseif blockedIgnore[region] then
+		blockedIgnore[region] = nil
+		SetIgnore(region, true)
+	end
+end
+
+local SweepFrame
+local showHooked = setmetatable({}, { __mode = "k" })
+local childCount = setmetatable({}, { __mode = "k" })
+
+-- A glow frame being shown: fix it before it's drawn. Glow frames may be
+-- set to ignore the bar's opacity from the start, without a call we'd see.
+local function OnPartShown(frame)
+	local owner = FindOwner(frame)
+	if owner and IsOwnerHidden(owner) then
+		SweepRegion(frame, true)
+		SweepFrame(frame, true, 1)
+	end
+end
+
+local function SweepList(hidden, depth, ...)
+	for i = 1, select("#", ...) do
+		local r = select(i, ...)
+		SweepRegion(r, hidden)
+		if r.GetChildren then
+			if not showHooked[r] and r.HookScript then
+				showHooked[r] = true
+				pcall(r.HookScript, r, "OnShow", OnPartShown)
+			end
+			if depth > 0 then SweepFrame(r, hidden, depth - 1) end
+		end
+	end
+end
+function SweepFrame(frame, hidden, depth)
+	SweepList(hidden, depth, frame:GetChildren())
+	SweepList(hidden, 0, frame:GetRegions())
+end
+
+-- Fixes (or restores) a button and everything on it
+local function SweepButton(button)
+	childCount[button] = button:GetNumChildren()
+	local hidden = IsOwnerHidden(button)
+	SweepRegion(button, hidden)
+	SweepFrame(button, hidden, 2)
+end
+
+-- Every frame, on hidden bars only: the button itself may be set to ignore
+-- the bar's opacity through a call we don't see (a copy of the function
+-- kept from before our hook), and new glow frames need their OnShow hook
+local function QuickCheck(button)
+	if button:GetNumChildren() ~= childCount[button] then
+		SweepButton(button)
+		return
+	end
+	local ignoring = button:IsIgnoringParentAlpha()
+	if ignoring and not issecret(ignoring) then
+		SweepButton(button)
+	end
+end
+
+local function CheckButtonGlows()
+	local copiesHidden = currentAlpha < 1 and root:IsShown()
+	if not (copiesHidden or origHiding) then return end
+	for i = 1, #mirrors do
+		local m = mirrors[i]
+		if copiesHidden then QuickCheck(m) end
+		if origHiding then QuickCheck(m.src) end
+	end
+end
+
+local function HookIgnoreParentAlpha()
+	local hooked = {}
+	local samples = { CreateFrame("Frame"), CreateFrame("Button") }
+	samples[3] = samples[1]:CreateTexture()
+	for _, sample in ipairs(samples) do
+		local mt = getmetatable(sample)
+		local index = mt and mt.__index
+		if type(index) == "table" and not hooked[index]
+			and type(index.SetIgnoreParentAlpha) == "function" then
+			hooked[index] = true
+			hooksecurefunc(index, "SetIgnoreParentAlpha", OnSetIgnoreParentAlpha)
+		end
+	end
+end
+
+-- Checks every button again; with onlyIfChanged, only the originals and
+-- only when they start or stop being hidden
+local function UpdateGlowOpacity(onlyIfChanged)
+	local hiding = (origManaged and (origTarget < 1 or origAlpha < 1)) and true or false
+	if onlyIfChanged and hiding == origHiding then return end
+	origHiding = hiding
+	for _, m in ipairs(mirrors) do
+		if not onlyIfChanged then SweepButton(m) end
+		SweepButton(m.src)
+	end
+end
+
 local function UpdateOriginals(elapsed)
 	local managed = HasAny(db.origHideWhen)
 	if not managed then
@@ -1198,6 +1355,7 @@ local function UpdateOriginals(elapsed)
 			settingOrigAlpha = true
 			for frame in pairs(origTouched) do frame:SetAlpha(1) end
 			settingOrigAlpha = false
+			UpdateGlowOpacity(true)
 		end
 		return
 	end
@@ -1213,6 +1371,7 @@ local function UpdateOriginals(elapsed)
 	if elapsed == nil or origAlpha ~= before then
 		ApplyOriginalAlpha()
 	end
+	UpdateGlowOpacity(true)
 end
 
 ---------------------------------------------------------------------------
@@ -1233,6 +1392,7 @@ function ns.Refresh()
 	CollectOriginals()
 	origTarget = OriginalsTarget()
 	UpdateOriginals(nil)
+	UpdateGlowOpacity()
 	if ns.OnRefresh then ns.OnRefresh() end
 end
 
@@ -1328,6 +1488,11 @@ local function CreateMirrors()
 		end
 	end
 
+	for _, m in ipairs(mirrors) do
+		glowOwner[m] = true
+		glowOwner[m.src] = "orig"
+	end
+	HookIgnoreParentAlpha()
 	RegisterWithGlowingBars()
 end
 
@@ -1353,6 +1518,7 @@ local function Setup()
 		if origAlpha ~= origTarget or (origManaged and not HasAny(db.origHideWhen)) then
 			UpdateOriginals(elapsed)
 		end
+		CheckButtonGlows()
 
 		-- Copy changes right away, but only for buttons that changed,
 		-- and not while the copies are invisible
@@ -1413,6 +1579,8 @@ local function Setup()
 			for i = 1, #mirrors do
 				MarkAll(mirrors[i])
 			end
+			-- Glows set to ignore a hidden bar's opacity, in case a hook missed one
+			UpdateGlowOpacity()
 			-- If the copies ended up hidden (for example the originals
 			-- couldn't be measured for a moment), try again
 			if db.enabled and not root:IsShown() then
@@ -1426,6 +1594,7 @@ local function Setup()
 	CollectOriginals()
 	origTarget = OriginalsTarget()
 	UpdateOriginals(nil)
+	UpdateGlowOpacity()
 
 	if ns.OnSetup then
 		for _, fn in ipairs(ns.OnSetup) do
