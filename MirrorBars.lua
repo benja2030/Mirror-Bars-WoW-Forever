@@ -1559,9 +1559,9 @@ end
 -- or take spells by mistake. Keybinds always work.
 -- The bars are protected: their mouse can't change in combat. Right before
 -- combat starts (the last moment it's allowed) it's decided for the whole
--- fight: clickable only if they're visible then (or shown by combat). A
--- bar that is invisible when combat starts can't be clicked until it ends,
--- even if it shows up on mouse over.
+-- fight: clickable if they can show up at any point in it (mouse over, a
+-- condition that changes, copies that hide). Only bars sure to stay
+-- invisible the whole fight are blocked.
 ---------------------------------------------------------------------------
 
 local origMouseOff = {}     -- frame -> parts whose mouse we turned off
@@ -1594,21 +1594,53 @@ local function RestoreOriginalMouse(frame)
 	origMouseOff[frame] = nil
 end
 
--- Will the originals be visible during the fight about to start?
--- Conditions are answered as if combat had already started.
-local function OriginalsShownForFight()
-	if not HasAny(db.origHideWhen) or db.origAlphaHidden > 0 then return true end
-	if EditModeManagerFrame and EditModeManagerFrame:IsShown() then return true end
-	for _, c in ipairs(ns.ORIGINAL_CONDITIONS) do
-		if db.origHideWhen[c.key] then
-			if c.key == "combat" then return false end
+-- A condition set answered as if combat had already started
+local function AnyTrueForFight(set)
+	for _, c in ipairs(ns.CONDITIONS) do
+		if set[c.key] then
+			if c.key == "combat" then return true end
 			if c.key ~= "nocombat" then
 				local ok, result = pcall(c.test)
-				if ok and result then return false end
+				if ok and result then return true end
 			end
 		end
 	end
-	return true
+	return false
+end
+
+-- Will the copies be visible during the whole fight about to start?
+local function CopiesShownForFight()
+	if unlocked then return true end
+	local shown = not HasAny(db.showWhen) or AnyTrueForFight(db.showWhen)
+	if HasAny(db.hideWhen) and AnyTrueForFight(db.hideWhen) then shown = false end
+	local alpha = (shown and db.alphaShown or db.alphaHidden) / 100
+	return root:IsShown() and alpha > 0.05
+end
+
+-- Can the originals be visible at some point in the fight about to start?
+-- Only bars that are sure to stay invisible the whole fight (hidden by
+-- "Always", "In combat", or by copies that stay visible) are blocked.
+local function OriginalsMouseForFight()
+	if not HasAny(db.origHideWhen) or db.origAlphaHidden > 0 then return true end
+	if EditModeManagerFrame and EditModeManagerFrame:IsShown() then return true end
+	-- They show on mouse over
+	if db.origHover then return true end
+	local hidden = false
+	for _, c in ipairs(ns.ORIGINAL_CONDITIONS) do
+		if db.origHideWhen[c.key] then
+			if c.key == "always" or c.key == "combat" then
+				hidden = true
+			elseif c.key == "copies" then
+				-- The copies may hide during the fight, showing the originals
+				if HasChangingConditions() then return true end
+				if CopiesShownForFight() then hidden = true end
+			elseif c.key ~= "nocombat" then
+				-- Can change during the fight (target, moving...)
+				return true
+			end
+		end
+	end
+	return not hidden
 end
 
 local function OriginalsMouseWanted()
@@ -1634,7 +1666,7 @@ end
 
 -- Right before combat
 local function ChooseOriginalMouseForFight()
-	origFightMouse = (not origManaged) or OriginalsShownForFight()
+	origFightMouse = (not origManaged) or OriginalsMouseForFight()
 	ApplyOriginalMouse(true)
 end
 
