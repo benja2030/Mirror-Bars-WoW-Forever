@@ -26,6 +26,7 @@ ns.BARS = {
 local BUTTONS_PER_BAR = 12
 local SYNC_INTERVAL = 0.1       -- cheap checks (shown, conditions, glow)
 local FULL_SYNC_INTERVAL = 2    -- full copy of every button, as a safety net
+local SLOW_SYNC_EVERY = 5       -- heavier safety nets every 5 full syncs (10 s)
 local FADE_TIME = 0.2            -- default fade duration, in seconds
 
 local DEFAULTS = {
@@ -65,6 +66,7 @@ local mirrors = {}
 -- Copies with something to update. Instead of looking at all 96 copies every
 -- frame, changes put the copy in this queue and only those get updated.
 local queue, queued = {}, {}
+local spareQueue = {}
 local function Queue(m)
 	if not queued[m] then
 		queued[m] = true
@@ -623,19 +625,52 @@ end
 -- Visible textures and texts of a bar, skipping buttons (action buttons,
 -- page arrows), cooldowns, status bars and the Edit Mode highlight
 local function CollectArt(frame, bar, list, depth)
-	for i = 1, select("#", frame:GetRegions()) do
-		local r = select(i, frame:GetRegions())
+	local regions = { frame:GetRegions() }
+	for i = 1, #regions do
+		local r = regions[i]
 		if (r:IsObjectType("Texture") or r:IsObjectType("FontString")) and r:IsVisible() then
 			list[#list + 1] = r
 		end
 	end
 	if depth <= 0 then return end
-	for i = 1, select("#", frame:GetChildren()) do
-		local child = select(i, frame:GetChildren())
+	local children = { frame:GetChildren() }
+	for i = 1, #children do
+		local child = children[i]
 		if child:GetObjectType() == "Frame" and child ~= bar.Selection and child:IsVisible() then
 			CollectArt(child, bar, list, depth - 1)
 		end
 	end
+end
+
+-- Copies how an art region looks (texture or text) onto its clone
+local function CopyArtLook(src, c, bar, isText, s, uiScale)
+	local layer, sublevel = src:GetDrawLayer()
+	if layer then c:SetDrawLayer(layer, sublevel) end
+	if isText then
+		local font, size, flags = src:GetFont()
+		if font then c:SetFont(font, size * s / uiScale, flags) end
+		c:SetText(src:GetText() or "")
+		c:SetTextColor(src:GetTextColor())
+		c:SetJustifyH(src:GetJustifyH())
+		c:SetJustifyV(src:GetJustifyV())
+	else
+		local atlas = src.GetAtlas and src:GetAtlas()
+		if atlas and not issecret(atlas) then
+			c:SetAtlas(atlas, false)
+		else
+			c:SetTexture(src:GetTexture())
+		end
+		c:SetTexCoord(src:GetTexCoord())
+		c:SetBlendMode(src:GetBlendMode())
+		c:SetDesaturated(src:IsDesaturated())
+		c:SetVertexColor(src:GetVertexColor())
+		if src.GetRotation then c:SetRotation(src:GetRotation()) end
+		if src.GetHorizTile then
+			c:SetHorizTile(src:GetHorizTile())
+			c:SetVertTile(src:GetVertTile())
+		end
+	end
+	c:SetAlpha(ArtAlpha(src, bar))
 end
 
 local function SyncArtRegion(src, bar, uiScale, sx, sy, extend)
@@ -649,35 +684,7 @@ local function SyncArtRegion(src, bar, uiScale, sx, sy, extend)
 		artClones[src] = c
 		if isText then artTexts[src] = c end
 	end
-	pcall(function()
-		local layer, sublevel = src:GetDrawLayer()
-		if layer then c:SetDrawLayer(layer, sublevel) end
-		if isText then
-			local font, size, flags = src:GetFont()
-			if font then c:SetFont(font, size * s / uiScale, flags) end
-			c:SetText(src:GetText() or "")
-			c:SetTextColor(src:GetTextColor())
-			c:SetJustifyH(src:GetJustifyH())
-			c:SetJustifyV(src:GetJustifyV())
-		else
-			local atlas = src.GetAtlas and src:GetAtlas()
-			if atlas and not issecret(atlas) then
-				c:SetAtlas(atlas, false)
-			else
-				c:SetTexture(src:GetTexture())
-			end
-			c:SetTexCoord(src:GetTexCoord())
-			c:SetBlendMode(src:GetBlendMode())
-			c:SetDesaturated(src:IsDesaturated())
-			c:SetVertexColor(src:GetVertexColor())
-			if src.GetRotation then c:SetRotation(src:GetRotation()) end
-			if src.GetHorizTile then
-				c:SetHorizTile(src:GetHorizTile())
-				c:SetVertTile(src:GetVertTile())
-			end
-		end
-		c:SetAlpha(ArtAlpha(src, bar))
-	end)
+	pcall(CopyArtLook, src, c, bar, isText, s, uiScale)
 	c:SetSize(width / uiScale, height / uiScale)
 	c:ClearAllPoints()
 	c:SetPoint("CENTER", root, "CENTER",
@@ -951,7 +958,7 @@ local function CreateMirror(src, barIndex, index)
 end
 
 -- Cheap checks, every tick: is the original shown, glow, charge cooldown
-local function CheckMirror(m)
+local function CheckMirror(m, invisible)
 	-- The slot the copy shows, read by other addons (Glowing Bars):
 	-- the main bar's slot changes with stances and paging
 	local action = m.src.action
@@ -967,9 +974,17 @@ local function CheckMirror(m)
 	if not CombatLocked() and m:IsShown() ~= shown then
 		m:SetShown(shown)
 	end
-	if m:IsShown() then
-		pcall(SyncChargeCooldown, m)
-		pcall(SyncAlert, m)
+	-- Not while the copies are invisible: caught up on the next tick
+	-- once they show
+	if m:IsShown() and not invisible then
+		-- Cheap tests first: most buttons have nothing to do here
+		if not m.chargeCooldown and m.src.chargeCooldown then
+			pcall(SyncChargeCooldown, m)
+		end
+		local a = m.src.SpellActivationAlert
+		if m.alertOn or (a and a:IsShown()) then
+			pcall(SyncAlert, m)
+		end
 	end
 end
 
@@ -1399,13 +1414,18 @@ local function FindOwner(region)
 	end
 end
 
+-- The game's own function, not the one on the region: the copies have it
+-- replaced by a no-op (and hooked), which wouldn't change anything
 local function SetIgnore(region, value)
+	local mt = getmetatable(region)
+	local index = mt and mt.__index
+	local fn = type(index) == "table" and index.SetIgnoreParentAlpha or region.SetIgnoreParentAlpha
 	settingIgnore = true
-	pcall(region.SetIgnoreParentAlpha, region, value)
+	pcall(fn, region, value)
 	settingIgnore = false
 end
 
--- Hooked on every frame and texture: undo it right away when it's one of
+-- Hooked on our buttons and their parts: undo it right away when it's one of
 -- our buttons (or part of one) on a hidden bar
 local function OnSetIgnoreParentAlpha(region, value)
 	if settingIgnore or issecret(value) then return end
@@ -1419,7 +1439,41 @@ local function OnSetIgnoreParentAlpha(region, value)
 	end
 end
 
-local function SweepRegion(region, hidden)
+local showHooked = setmetatable({}, { __mode = "k" })    -- frames with our OnShow hook
+local ignoreHooked = setmetatable({}, { __mode = "k" })  -- regions with our SetIgnoreParentAlpha hook
+local childCount = setmetatable({}, { __mode = "k" })
+-- Glowing Bars is loaded (it loads before us). Without it nothing makes
+-- our buttons ignore their bar's opacity, so none of this runs.
+local glowWatch = false
+
+local SweepRegion, SweepFrame
+
+-- A glow frame being shown: fix it before it's drawn. Glow frames may be
+-- set to ignore the bar's opacity from the start, without a call we'd see.
+local function OnPartShown(frame)
+	local owner = FindOwner(frame)
+	if owner and IsOwnerHidden(owner) then
+		SweepRegion(frame, true)
+		SweepFrame(frame, true, 1)
+	end
+end
+
+-- Hooks on the region itself (not on every frame of the game)
+local function HookRegion(r)
+	if not ignoreHooked[r] then
+		ignoreHooked[r] = true
+		if type(r.SetIgnoreParentAlpha) == "function" then
+			pcall(hooksecurefunc, r, "SetIgnoreParentAlpha", OnSetIgnoreParentAlpha)
+		end
+	end
+	if r.GetChildren and not showHooked[r] and r.HookScript then
+		showHooked[r] = true
+		pcall(r.HookScript, r, "OnShow", OnPartShown)
+	end
+end
+
+function SweepRegion(region, hidden)
+	HookRegion(region)
 	if hidden then
 		if not region.IsIgnoringParentAlpha then return end
 		local ok, ignoring = pcall(region.IsIgnoringParentAlpha, region)
@@ -1433,36 +1487,16 @@ local function SweepRegion(region, hidden)
 	end
 end
 
-local SweepFrame
-local showHooked = setmetatable({}, { __mode = "k" })
-local childCount = setmetatable({}, { __mode = "k" })
-
--- A glow frame being shown: fix it before it's drawn. Glow frames may be
--- set to ignore the bar's opacity from the start, without a call we'd see.
-local function OnPartShown(frame)
-	local owner = FindOwner(frame)
-	if owner and IsOwnerHidden(owner) then
-		SweepRegion(frame, true)
-		SweepFrame(frame, true, 1)
-	end
-end
-
-local function SweepList(hidden, depth, ...)
-	for i = 1, select("#", ...) do
-		local r = select(i, ...)
-		SweepRegion(r, hidden)
-		if r.GetChildren then
-			if not showHooked[r] and r.HookScript then
-				showHooked[r] = true
-				pcall(r.HookScript, r, "OnShow", OnPartShown)
-			end
-			if depth > 0 then SweepFrame(r, hidden, depth - 1) end
-		end
-	end
-end
 function SweepFrame(frame, hidden, depth)
-	SweepList(hidden, depth, frame:GetChildren())
-	SweepList(hidden, 0, frame:GetRegions())
+	local children = { frame:GetChildren() }
+	for i = 1, #children do
+		SweepRegion(children[i], hidden)
+		if depth > 0 then SweepFrame(children[i], hidden, depth - 1) end
+	end
+	local regions = { frame:GetRegions() }
+	for i = 1, #regions do
+		SweepRegion(regions[i], hidden)
+	end
 end
 
 -- Fixes (or restores) a button and everything on it
@@ -1473,55 +1507,51 @@ local function SweepButton(button)
 	SweepFrame(button, hidden, 2)
 end
 
--- Every frame, on hidden bars only: the button itself may be set to ignore
--- the bar's opacity through a call we don't see (a copy of the function
--- kept from before our hook), and new glow frames need their OnShow hook
-local function QuickCheck(button)
-	if button:GetNumChildren() ~= childCount[button] then
-		SweepButton(button)
-		return
-	end
-	local ignoring = button:IsIgnoringParentAlpha()
-	if ignoring and not issecret(ignoring) then
-		SweepButton(button)
-	end
-end
-
+-- Once a second, on hidden bars only (like UI Visibility): each button is
+-- hooked, so this is only a safety net for a button set to ignore its bar
+-- without passing through the hook, and it gives new glow frames their
+-- hooks. Only the buttons are asked, not their parts.
 local function CheckButtonGlows()
+	if not glowWatch then return end
 	local copiesHidden = currentAlpha < 1 and root:IsShown()
 	if not (copiesHidden or origHiding) then return end
+	local start = prof and now()
 	for i = 1, #mirrors do
 		local m = mirrors[i]
-		if copiesHidden then QuickCheck(m) end
-		if origHiding then QuickCheck(m.src) end
-	end
-end
-
-local function HookIgnoreParentAlpha()
-	local hooked = {}
-	local samples = { CreateFrame("Frame"), CreateFrame("Button") }
-	samples[3] = samples[1]:CreateTexture()
-	for _, sample in ipairs(samples) do
-		local mt = getmetatable(sample)
-		local index = mt and mt.__index
-		if type(index) == "table" and not hooked[index]
-			and type(index.SetIgnoreParentAlpha) == "function" then
-			hooked[index] = true
-			hooksecurefunc(index, "SetIgnoreParentAlpha", OnSetIgnoreParentAlpha)
+		if copiesHidden then
+			if m:GetNumChildren() ~= childCount[m] then
+				SweepButton(m)
+			else
+				local v = m:IsIgnoringParentAlpha()
+				if not issecret(v) and v then SweepRegion(m, true) end
+			end
+		end
+		local src = m.src
+		if origHiding and IsOwnerHidden(src) then
+			if src:GetNumChildren() ~= childCount[src] then
+				SweepButton(src)
+			else
+				local v = src:IsIgnoringParentAlpha()
+				if not issecret(v) and v then SweepRegion(src, true) end
+			end
 		end
 	end
+	if prof then Measure("glows: every second", start) end
 end
 
 -- Checks every button again; with onlyIfChanged, only the originals and
 -- only when they start or stop being hidden
 local function UpdateGlowOpacity(onlyIfChanged)
+	if not glowWatch then return end
 	local hiding = (origManaged and (origTarget < 1 or origAlpha < 1)) and true or false
 	if onlyIfChanged and hiding == origHiding then return end
 	origHiding = hiding
+	local start = prof and now()
 	for _, m in ipairs(mirrors) do
 		if not onlyIfChanged then SweepButton(m) end
 		SweepButton(m.src)
 	end
+	if prof then Measure("glows: full sweep", start) end
 end
 
 local function UpdateOriginals(elapsed)
@@ -1789,7 +1819,8 @@ local function CreateMirrors()
 		glowOwner[m] = true
 		glowOwner[m.src] = "orig"
 	end
-	HookIgnoreParentAlpha()
+	local IsLoaded = C_AddOns and C_AddOns.IsAddOnLoaded or IsAddOnLoaded
+	glowWatch = (IsLoaded and IsLoaded("GlowingBars")) and true or false
 	RegisterWithGlowingBars()
 end
 
@@ -1800,7 +1831,8 @@ local function Setup()
 		EditModeManagerFrame:HookScript("OnHide", RequestLayout)
 	end
 
-	local tickTimer, fullTimer = 0, 0
+	local tickTimer, fullTimer, slowCount, glowTimer = 0, 0, 0, 0
+	local checkTurn = false
 	local target = 1
 	-- Runs on its own frame, never hidden: if it ran on the copies' frame,
 	-- it would stop when the copies are hidden and could never bring them back
@@ -1815,7 +1847,6 @@ local function Setup()
 		if origAlpha ~= origTarget or (origManaged and not HasAny(db.origHideWhen)) then
 			UpdateOriginals(elapsed)
 		end
-		CheckButtonGlows()
 
 		-- Copy changes right away, but only for buttons that changed,
 		-- and not while the copies are invisible
@@ -1823,8 +1854,9 @@ local function Setup()
 		if not invisible then
 			local start = prof and now()
 			if #queue > 0 then
+				-- Two tables taking turns: no new table every frame
 				local list = queue
-				queue = {}
+				queue = spareQueue
 				for i = 1, #list do
 					local m = list[i]
 					queued[m] = nil
@@ -1832,6 +1864,8 @@ local function Setup()
 						SyncLook(m)
 					end
 				end
+				wipe(list)
+				spareQueue = list
 			end
 			-- Pressed copies only, until released
 			for m in pairs(watchPressed) do
@@ -1859,15 +1893,26 @@ local function Setup()
 		origTarget = OriginalsTarget()
 		ApplyOriginalMouse()
 		if prof then Measure("conditions", start) start = now() end
-		for i = 1, #mirrors do
-			CheckMirror(mirrors[i])
+		-- Copies' checks every other tick (0.2 s): conditions stay at 0.1 s
+		checkTurn = not checkTurn
+		if checkTurn then
+			local invisible = currentAlpha == 0 and target == 0
+			for i = 1, #mirrors do
+				CheckMirror(mirrors[i], invisible)
+			end
+			if prof then Measure("checks (shown, glow)", start) end
 		end
-		if prof then Measure("checks (shown, glow)", start) start = now() end
+		if prof then start = now() end
 		if needsLayout then
 			Layout()
 			if prof then Measure("layout", start) end
 		end
 		if currentAlpha > 0 then SyncArtTexts() end
+		glowTimer = glowTimer + SYNC_INTERVAL
+		if glowTimer >= 1 then
+			glowTimer = 0
+			CheckButtonGlows()
+		end
 		ApplyClicks(false)
 
 		-- Safety net: a full copy every few seconds, in case something
@@ -1878,12 +1923,18 @@ local function Setup()
 			for i = 1, #mirrors do
 				MarkAll(mirrors[i])
 			end
-			-- Glows set to ignore a hidden bar's opacity, in case a hook missed one
-			UpdateGlowOpacity()
-			-- Original bars' parts the game gave the mouse back to
-			if not origMouseOn then ApplyOriginalMouse(true) end
-			-- Bar art shown or hidden (Edit Mode's "Hide Bar Art", paging...)
-			SyncArt()
+			-- Slower safety nets (every few full syncs): they walk every
+			-- part of every button, so they don't run often
+			slowCount = slowCount + 1
+			if slowCount >= SLOW_SYNC_EVERY then
+				slowCount = 0
+				local s2 = prof and now()
+				-- Original bars' parts the game gave the mouse back to
+				if not origMouseOn then ApplyOriginalMouse(true) end
+				-- Bar art shown or hidden (Edit Mode's "Hide Bar Art"...)
+				SyncArt()
+				if prof then Measure("slow safety nets", s2) end
+			end
 			-- If the copies ended up hidden (for example the originals
 			-- couldn't be measured for a moment), try again
 			if db.enabled and not root:IsShown() then
