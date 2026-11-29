@@ -98,7 +98,9 @@ local function Slider(parent, label, x, y, width, minValue, maxValue, step, get,
 
 	local ok, s = pcall(CreateFrame, "Frame", nil, parent, "MinimalSliderWithSteppersTemplate")
 	if ok and s and s.Init and MinimalSliderWithSteppersMixin then
-		s:SetSize(width, 20)
+		-- The value is drawn to the right of the slider, outside its frame:
+		-- leave room for it inside the given width
+		s:SetSize(width - 50, 20)
 		s:SetPoint("TOPLEFT", x, y - 18)
 		local formatters = {}
 		if CreateMinimalSliderFormatter then
